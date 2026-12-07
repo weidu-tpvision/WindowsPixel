@@ -551,20 +551,73 @@ external:
     return 1;
 }
 
+static HvExclStripe *excl_stripe_for(HvMachine *m, const void *host) {
+    return &m->excl_stripes[((uintptr_t)host >> 6) & (HV_EXCL_STRIPES - 1)];
+}
+
+static void excl_stripe_lock(HvExclStripe *st) {
+    while (__atomic_exchange_n(&st->lock, 1u, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
+}
+
+static void excl_stripe_unlock(HvExclStripe *st) {
+    __atomic_store_n(&st->lock, 0u, __ATOMIC_RELEASE);
+}
+
 static int do_exclusive(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint64_t pc) {
     uint32_t bytes = op->bytes;
     int pair = bytes == (2u << op->size); /* LDXP/STXP: decode sets bytes to two registers' worth */
     if (va & (bytes - 1)) return alignment_fault(cpu, va, op->store, pc);
     uint32_t esize = pair ? 1u << op->size : bytes;
     if (op->load) {
-        uint8_t buf[16];
-        if (hv_vmem_xfer(cpu, va, buf, bytes, 0, el, pc)) return 1;
+        void *host = NULL;
+        if (!cpu->m->watch_va && !cpu->m->watch_pa && ((va & ((1u << HV_TLB_PAGE_BITS) - 1)) + bytes <= (1u << HV_TLB_PAGE_BITS))) {
+            HvTlbEntry *t = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(cpu, el));
+            uint64_t tag = __atomic_load_n(&t->read_tag, __ATOMIC_RELAXED);
+            if (tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~((1ull << HV_TLB_PAGE_BITS) - 1)))
+                host = (void *)(uintptr_t)(va + (uint64_t)t->addend);
+        }
+        if (!host) {
+            uint64_t pa;
+            uint32_t fsc = hv_mmu_access(cpu, va, HV_ACC_READ, el, &pa);
+            if (fsc) {
+                hv_raise_abort(cpu, 0, va, fsc, 0, fsc >= 0x14 && fsc <= 0x17, pc);
+                return 1;
+            }
+            host = hv_phys_ptr(cpu->m, pa, bytes);
+        }
+        uint64_t v0 = 0, v1 = 0, ver = 0;
+        if (host) {
+            HvExclStripe *st = excl_stripe_for(cpu->m, host);
+            for (;;) {
+                ver = __atomic_load_n(&st->ver, __ATOMIC_ACQUIRE);
+                if (ver & 1) { __asm__ volatile("yield"); continue; }
+                if (bytes == 16) {
+                    __asm__ volatile("ldp %0, %1, [%2]" : "=r"(v0), "=r"(v1) : "r"(host) : "memory");
+                } else if (bytes == 8) {
+                    uint64_t q = __atomic_load_n((const uint64_t *)host, __ATOMIC_RELAXED);
+                    v0 = pair ? (uint32_t)q : q;
+                    v1 = pair ? (q >> 32) : 0;
+                } else {
+                    v0 = load_host(host, op->size);
+                    v1 = 0;
+                }
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&st->ver, __ATOMIC_ACQUIRE) == ver) break;
+            }
+        } else {
+            uint8_t buf[16];
+            if (hv_vmem_xfer(cpu, va, buf, bytes, 0, el, pc)) return 1;
+            v0 = le(buf, esize);
+            v1 = pair ? le(buf + esize, esize) : 0;
+        }
         cpu->excl_addr = va;
         cpu->excl_size = bytes;
-        cpu->excl_val[0] = le(buf, esize);
-        cpu->excl_val[1] = pair ? le(buf + esize, esize) : 0;
-        set_gpr(cpu, op->rt, cpu->excl_val[0]);
-        if (pair) set_gpr(cpu, op->rt2, cpu->excl_val[1]);
+        cpu->excl_host = host;
+        cpu->excl_ver = ver;
+        cpu->excl_val[0] = v0;
+        cpu->excl_val[1] = v1;
+        set_gpr(cpu, op->rt, v0);
+        if (pair) set_gpr(cpu, op->rt2, v1);
         return 0;
     }
     void *host;
@@ -576,16 +629,25 @@ static int do_exclusive(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint
     if (cpu->excl_addr == va && cpu->excl_size == bytes) {
         if (!host) {
             ok = !hv_phys_write(cpu->m, pa, &n0, esize) && (!pair || !hv_phys_write(cpu->m, pa + esize, &n1, esize));
-        } else if (!pair) {
-            uint64_t expect = cpu->excl_val[0];
-            ok = cas_host(host, op->size, &expect, n0);
-        } else if (esize == 4) {
-            uint64_t expect = cpu->excl_val[0] | cpu->excl_val[1] << 32;
-            ok = cas_host(host, 3, &expect, n0 | n1 << 32);
         } else {
-            __uint128_t expect = (__uint128_t)cpu->excl_val[1] << 64 | cpu->excl_val[0];
-            ok = __atomic_compare_exchange_n((__uint128_t *)host, &expect, (__uint128_t)n1 << 64 | n0, 0,
-                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            HvExclStripe *st = excl_stripe_for(cpu->m, host);
+            excl_stripe_lock(st);
+            if (cpu->excl_host == host && st->ver == cpu->excl_ver) {
+                __atomic_store_n(&st->ver, st->ver + 1, __ATOMIC_RELEASE);
+                if (!pair) {
+                    uint64_t expect = cpu->excl_val[0];
+                    ok = cas_host(host, op->size, &expect, n0);
+                } else if (esize == 4) {
+                    uint64_t expect = cpu->excl_val[0] | cpu->excl_val[1] << 32;
+                    ok = cas_host(host, 3, &expect, n0 | n1 << 32);
+                } else {
+                    __uint128_t expect = (__uint128_t)cpu->excl_val[1] << 64 | cpu->excl_val[0];
+                    ok = __atomic_compare_exchange_n((__uint128_t *)host, &expect, (__uint128_t)n1 << 64 | n0, 0,
+                                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                }
+                __atomic_store_n(&st->ver, st->ver + 1, __ATOMIC_RELEASE);
+            }
+            excl_stripe_unlock(st);
         }
     }
     cpu->excl_addr = ~0ull;

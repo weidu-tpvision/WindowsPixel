@@ -287,31 +287,38 @@ One "freeze" during testing (a dark screen with a moving pointer) turned out **n
   - the restart then completed cleanly ("guest requested PSCI SYSTEM_RESET — rebooting...") and Windows booted normally.
 - **Lesson:** "screen dark, mouse moves" is not a reliable freeze signal. Check whether the vCPU threads are spinning (the `bt` state dump) and the exception rate in the stats.
 
-### Root-cause analysis & fixes applied (2026-11-27)
+### Definitive root cause found & fixed (2026-12-07)
 
-Closer inspection of the counters from `work/winvm_stats3.log` against `core/mmu.c` and `core/sysreg.c` pinpoints how the livelock occurs:
+Running a 30-minute automated stress test with the enhanced `fault_loop_report()` dump (`ccc2906`) caught the exact freeze at `t ≈ 1349s` and revealed the **true root cause**:
 
-1. **What the 2:1 `exceptions` vs `slow_why[5]` ratio proves:**
-   - During the freeze, `exceptions` ran at **2,450K/s**, `SVC/ERET resumed in place` at **4.2M/s** (~800 ns per full fault + `MmAccessFault` + `ERET` round-trip), and `slow_why[5]` (`entry-but-tag`) ran at **1,181K/s** — almost Move-for-Move **half** of `2,450K/s` (`96.4%`).
-   - In `hv_tlb_refill()` (`core/mmu.c`), `slow_why[5]` is incremented via `last_refill_key` when the **exact same `(va, flags)`** misses twice in a row with **zero intervening `hv_tlb_refill()` calls** (`Fault #1` sets `last_refill_key = rkey`; `Fault #2` sees `last_refill_key == rkey`, resets it to `0`, and bumps `slow_why[5]++`).
-   - That 2:1 ping-pong proves two things simultaneously:
-     1. Inside `MmAccessFault(0x150f204)`, Windows took **zero software-TLB misses** on 96%+ of iterations: every read `MmAccessFault` made to inspect its self-referential page tables (`MmPteBase`, `0xFFFFF680...` in `TTBR1_EL1`) **hit in `cpu->tlb[1]`**.
-     2. At ~800 ns per round-trip, `MmAccessFault` was taking its lock-free *"PTE/PDE/PPE already valid $\to$ spurious TLB fault $\to$ `return STATUS_SUCCESS`"* early exit after reading `MmPteBase` through `cpu->tlb[1]`, while `hv_mmu_walk()` walking guest physical RAM from `cpu->ttbr0_el1` saw `L1` (`DFSC 0x05`) or `L2` (`DFSC 0x06`) invalid.
+```
+winvm: FAULT LOOP on cpu 2: 20000 identical data aborts in a row (fsc 05) at el1 pc fffff801ae22e058 insn f940012a va 150f204
+    daif 40 pstate_extra 0 (PAN 0) spsr 80000044 elr fffff801ae22e050
+    code around pc: 00000000 00000000 c87f2408 b40000e9 *f940012a d1000508 c82b2808 35ffff6b
+    x0 = fffff801a7765400, [x0] = { 000000000000001b, 000000000150f204 }
+```
 
-2. **Two engine bugs that produce that exact mismatch (both now fixed):**
-   - **Bug A — Unsynchronized SMP remote `TLBI` shootdown (`hv_tlbi_drop_remote_va` in `core/mmu.c`, fixed in `1dfbb4b`):**
-     Under heavy RAM pressure (94% of 4.5 GB) or during Start $\to$ Shut down (mass process teardown across 4 vCPUs), Windows's working-set trimmer constantly unmaps user pages and **reclaims L3/L2 page-table pages**, unmapping both the user VA and the self-map `MmPteBase` kernel VA (`0xFFFFF680...`) and issuing `TLBI ... IS` + `DSB ISH`.
-     Previously, `hv_tlbi_drop_remote_va()` wrote `HV_TLB_INVALID` to `target->tlb` and **returned `1` immediately without waiting for `target`**, even while `target->pc_state->tlb_live == 1` (and even when `fetched == 1`, it only called `hv_cpu_kick()` without `hv_cpu_sync()`). A remote vCPU that had *just* passed its inline `CBNZ U` TLB tag check in JIT code (especially if preempted by the Linux host scheduler for a few microseconds before the host load/store/atomic) completed its memory operation against the **old physical page** *after* `TLBI ... IS` + `DSB ISH` had returned and Windows recycled/reallocated that page as a page table or MM structure.
-     **Fix:** `hv_tlbi_drop_remote_va()` now checks low-56-bit tag matches (avoiding false conflict evictions on remote vCPUs) and returns `-1` whenever `target` holds `va` in its live `cpu->tlb` or active IJC, forcing `hv_cpu_post_tlbi` + `hv_cpu_sync` so `target` exits its translated block and retires all in-flight inline TLB accesses before `TLBI ... IS` completes.
-   - **Bug B — `va + len` wraparound at $2^{64}$ / $2^{56}$ on top-of-`TTBR1` range `TLBI`s (`core/mmu.c`, `core/sysreg.c`):**
-     In both `hv_tlbi_apply()` (`p < va + len`) and `hv_tlb_flush_kernel_range()` (`p < va + len` for $\le 16\text{ MB}$ ranges, and `hi = (va + len) & 0x00ffffffffffffffull` for $> 16\text{ MB}$ ranges), any kernel `TLBI RVAE1IS` reaching the top of the 64-bit address space (`va + len == 0` modulo $2^{64}$) wrapped the upper bound to **`0`**, turning `p < 0` / `pg < 0` into a **silent no-op** and leaving stale `TTBR1` kernel TLB entries behind in `cpu->tlb[1]`.
-     **Fix:** Rewrote both range loops and the big-range `[lo, hi)` bounds in terms of `span = (va - first) + len` and `hi = lo + span` (`lo < 2^{56}`, `span <= 2^{37}`), eliminating 64-bit and 56-bit wraparound completely (covered by unit tests in `tests/test_mmu.c`).
+Disassembling `code around pc` identifies the exact `ntoskrnl.exe` function — **`ExpInterlockedPopEntrySList`**:
+```asm
+fffff801ae22e050:  c87f2408   ldxp  x8, x9, [x0]        ; ExpInterlockedPopEntrySListResume
+fffff801ae22e054:  b40000e9   cbz   x9, +28
+fffff801ae22e058:  f940012a   ldr   x10, [x9]           ; ExpInterlockedPopEntrySListFault
+fffff801ae22e05c:  d1000508   sub   x8, x8, #1          ; Depth-- (NO sequence number!)
+fffff801ae22e060:  c82b2808   stxp  w11, x8, x10, [x0]
+fffff801ae22e064:  35ffff6b   cbnz  w11, -20
+```
 
-### Verification steps on DGX Spark
+**Why it livelocked (classic LL/SC ABA bug):**
+- Unlike x86-64's `cmpxchg16b` `SLIST_HEADER` (which embeds a sequence counter), **Windows 11 ARM64 stores only `{Depth, Head}` in `SLIST_HEADER` with no sequence counter** — relying on ARM64 hardware LL/SC (`LDXP`/`STXP`) failing on *any* intervening store to `[x0]`.
+- Previously, `translate_excl_pair()` emulated `LDXP`/`STXP` using a value-only 128-bit `CASPAL` against `EXCL_VAL`. Under SMP load, CPU 0 executed `ldxp` (`{27, A}`) and read `x10 = A->Next = B`; before CPU 0's `stxp`, CPU 1 popped `A` and `B`, overwrote in-use object `B`'s first field with the driver's constant header `0x0150f204`, pushed another item `D`, and pushed `A` back so `[x0]` returned to `{27, A}`.
+- CPU 0's `CASPAL` saw `[x0] == {27, A}` and **succeeded**, putting in-use object `B` back at the head of the lookaside list. The next pop loaded `B->Next = 0x0150f204` into `[x0 + 8]`, after which every `ExpInterlockedPopEntrySList` call on all 4 vCPUs faulted on `ldr x10, [0x0150f204]` and `KiCheckForSListAddress` redirected `ELR_EL1` back to `ldxp` forever (~2.45M exc/s).
 
-1. Run `./scripts/trace_freeze.sh run` (or `HV_FAULT_LOOP_FLUSH=1 ./scripts/trace_freeze.sh run`) under heavy memory pressure (Edge with multiple tabs, Store, Settings at 4.5 GB, followed by Start $\to$ Shut down) to confirm the livelock no longer reproduces with both fixes in place.
-2. If `FAULT LOOP` ever triggers again, the built-in detector in `core/exception.c` logs the exact faulting instruction word, `TTBR0`/`TTBR1`, L0–L3 physical descriptors, and whether `HV_FAULT_LOOP_FLUSH=1` (`TLBI VMALLE1`) clears it.
-3. Independent of correctness, moving NVMe `pread`/`pwrite`/`fsync` off vCPU threads (`dev_mu`) and reducing `tr_mu` contention remain worthwhile throughput optimizations.
+**Fix:**
+- Added a 64-stripe cacheline-aligned version + spinlock table (`HvExclStripe excl_stripes[64]` in `HvMachine`, indexed by `(host_ptr >> 6) & 63`) and routed all exclusive pairs (`LDXP`/`STXP`) through `do_exclusive()` in `core/memop.c`.
+- `LDXP` performs a lock-free seqlock snapshot of `(st->ver, [host])`; `STXP` acquires `st->lock`, verifies `st->ver == cpu->excl_ver` (rejecting any ABA where another CPU touched the cacheline even if the 128-bit value returned to the same bits), bumps `st->ver` across `CAS128`, and unlocks.
+- Verified with a dedicated ABA regression test (`test_excl_pair_aba` in `tests/test_mem.c`).
+
+*(In addition, the SMP remote `TLBI` synchronization fix in `1dfbb4b` and top-of-`TTBR1` $2^{64}$ range-wrap fix in `032df30` remain in place and materially improved SMP throughput.)*
 
 ---
 

@@ -2,6 +2,7 @@
 
 #include <stdlib.h>
 
+#include "memop.h"
 #include "mmu.h"
 
 DECLARE_PROGRAM(single);
@@ -143,6 +144,53 @@ static int test_mmio(HvMachine *m) {
     return bad;
 }
 
+/* Regression test for Windows 11 ARM64 ExpInterlockedPopEntrySList ABA bug:
+   CPU 0 executes LDXP x8, x9, [x0] reading {27, A}. Before CPU 0's STXP runs,
+   CPU 1 pops A ({26, B}) and pushes A back ({27, A} — exact same 128-bit value!).
+   Hardware LL/SC MUST fail CPU 0's STXP (w11 == 1) and leave [x0] intact. */
+static int test_excl_pair_aba(HvMachine *m) {
+    static HvCpu c0, c1;
+    hv_cpu_reset_index(&c0, m, 0);
+    hv_cpu_reset_index(&c1, m, 1);
+    uint64_t *hdr = (uint64_t *)(void *)data;
+    uint64_t va = (uint64_t)(uintptr_t)data;
+    const uint64_t A = 0xffffab8900001000ull, B = 0xffffab8900002000ull;
+    hdr[0] = 27;
+    hdr[1] = A;
+    c0.x[0] = va;
+    c1.x[0] = va;
+    /* ldxp x8, x9, [x0] = 0xc87f2408; stxp w11, x8, x10, [x0] = 0xc82b2808 */
+    hv_mem_emulate(&c0, 0xc87f2408u, 0); /* CPU 0 sees {27, A} */
+    /* CPU 1 pops A -> {26, B} */
+    hv_mem_emulate(&c1, 0xc87f2408u, 0);
+    c1.x[8] = 26; c1.x[10] = B;
+    hv_mem_emulate(&c1, 0xc82b2808u, 0);
+    if (c1.x[11] != 0 || hdr[0] != 26 || hdr[1] != B) {
+        printf("excl_aba    : FAIL (cpu1 pop failed)\n");
+        return 1;
+    }
+    /* CPU 1 pushes A back -> {27, A} (ABA!) */
+    hv_mem_emulate(&c1, 0xc87f2408u, 0);
+    c1.x[8] = 27; c1.x[10] = A;
+    hv_mem_emulate(&c1, 0xc82b2808u, 0);
+    if (c1.x[11] != 0 || hdr[0] != 27 || hdr[1] != A) {
+        printf("excl_aba    : FAIL (cpu1 push failed)\n");
+        return 1;
+    }
+    /* Now CPU 0 tries STXP {26, B} — MUST FAIL (w11 == 1) and keep {27, A}! */
+    c0.x[8] = 26; c0.x[10] = B;
+    hv_mem_emulate(&c0, 0xc82b2808u, 0);
+    m->cpus[1] = NULL;
+    m->ncpus = 1;
+    if (c0.x[11] != 1 || hdr[0] != 27 || hdr[1] != A) {
+        printf("excl_aba    : FAIL (ABA succeeded! w11=%llu hdr={%llu, %llx})\n",
+               (unsigned long long)c0.x[11], (unsigned long long)hdr[0], (unsigned long long)hdr[1]);
+        return 1;
+    }
+    printf("excl_aba    fast path         : ok\n");
+    return 0;
+}
+
 int main(void) {
     setenv("HV_GROUPS", "1", 0); /* grouped accesses are off by default: test them here */
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -197,7 +245,8 @@ int main(void) {
     hv_machine_add_mmio(&m, 0x20000000, 0x1000, NULL, dev_read, dev_write, "test device");
     m.slow_mem = 0;
     failed += test_mmio(&m);
-    printf("%zu programs x 3 modes + mmio, %d failures, %llu chained exits\n", count, failed,
+    failed += test_excl_pair_aba(&m);
+    printf("%zu programs x 3 modes + mmio + excl_aba, %d failures, %llu chained exits\n", count, failed,
            (unsigned long long)m.stats.chained);
     return failed != 0;
 }

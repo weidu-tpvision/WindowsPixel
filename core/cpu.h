@@ -160,6 +160,8 @@ typedef struct HvCpu {
     int halted;              /* SYSTEM_OFF / SYSTEM_RESET / guest panic: the machine stops */
     int off;                 /* PSCI: powered off (a secondary not started yet, or CPU_OFF) until CPU_ON */
     int parked_off;          /* off, and its thread is waiting (so CPU_ON may reset it) */
+    uint64_t excl_ver;       /* HvExclStripe.ver captured at LDXP/LDXR (ABA guard) */
+    void *excl_host;         /* host pointer captured at LDXP/LDXR */
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)

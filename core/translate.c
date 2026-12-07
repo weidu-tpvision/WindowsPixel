@@ -831,104 +831,7 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc, int from_exc
 static void put_load_field(Emit *e, int rt, uint32_t off);
 static void put_store_field(Emit *e, int rt, uint32_t off);
 
-/* LDXP/LDAXP and STXP/STLXP (64-bit or 128-bit exclusive pairs): Windows 11
-   SLISTs (ExInterlockedPopEntrySList / PushEntrySList) execute these 400K+/s.
-   Uses free scratch x6, x7, x15 (plus one spilled even pair on 128-bit STXP)
-   and native host LDP / CASAL / CASPAL after a single aligned TLB check. */
-static void translate_excl_pair(Emit *e, uint32_t insn, uint64_t pc) {
-    uint32_t sz = (insn >> 30) & 1; /* 0: two 32-bit words (8B), 1: two 64-bit words (16B) */
-    uint32_t bytes = 8u << sz, k = 3u + sz;
-    int rn = (insn >> 5) & 0x1f, rt = insn & 0x1f, rt2 = (insn >> 10) & 0x1f, rs = (insn >> 16) & 0x1f;
-    int load = (insn >> 22) & 1, acqrel = (insn >> 15) & 1;
-    if ((load && rt == rt2 && rt != 31) || (!load && (rs == 31 || rs == rt || rs == rt2 || rs == rn))) {
-        put_helper(e, pc, insn, HV_OP_MEM);
-        return;
-    }
-    int g_el = !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
-    uint32_t retry = e->n;
-    if (rn == 31) put(e, ADD_SP_TO(6));
-    else if (is_stolen(rn)) put(e, LDR_X(6, 28, slot_of(rn)));
-    else put(e, MOV_X(6, rn));
-    uint32_t tlb = put_tlb_slot(e, 7, 6, g_el);
-    put(e, LDR_X(15, 7, tlb + (load ? 0 : 8)));
-    put(e, SUB_X(15, 6, 15));
-    put(e, 0xd1000000u | HV_TLB_ADJ << 10 | 15 << 5 | 15); /* sub x15, x15, #ADJ */
-    put(e, 0x92400000u | (64u - HV_TLB_PAGE_BITS) << 16 | (63u - HV_TLB_PAGE_BITS + k) << 10 | 15 << 5 | 15);
-    put(e, CBNZ_X(15));
-    uint32_t rflags = 1u << 9 | 1u << 10 | (uint32_t)(load ? 0 : 1) | (uint32_t)g_el << 1 | (bytes - 1) << 3;
-    put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .addr = 6, .retry = retry, .rflags = rflags});
-    uint32_t slow = e->nool - 1;
-    put(e, LDR_X(15, 7, tlb + 24));
-    put(e, ADD_LSL(15, 6, 15, 0)); /* x15 = aligned host pointer, x6 = guest VA */
-
-    if (load) {
-        put(e, STR_X(6, 28, HV_CPU_EXCL_ADDR));
-        put(e, 0x52800007u | bytes << 5);
-        put(e, 0xb9000000u | (HV_CPU_EXCL_SIZE / 4) << 10 | 28 << 5 | 7);
-        if (!sz) {
-            put(e, acqrel ? (0xc8dffc06u | 15u << 5) : LDR_X(6, 15, 0)); /* ldar / ldr x6, [x15] */
-            put(e, UBFM_X(7, 6, 32, 63));
-            put(e, UBFM_X(6, 6, 0, 31));
-        } else {
-            put(e, LDP_X(6, 7, 15, 0)); /* 16B-aligned LDP is single-copy atomic on Apple Silicon (FEAT_LSE2) */
-            if (acqrel) put(e, 0xd50339bfu); /* dmb ishld */
-        }
-        put(e, STR_X(6, 28, HV_CPU_EXCL_VAL));
-        put(e, STR_X(7, 28, HV_CPU_EXCL_VAL + 8));
-        if (rt != 31) put(e, is_stolen(rt) ? STR_X(6, 28, slot_of(rt)) : MOV_X(rt, 6));
-        if (rt2 != 31) put(e, is_stolen(rt2) ? STR_X(7, 28, slot_of(rt2)) : MOV_X(rt2, 7));
-        e->ool[slow].join = e->n;
-        return;
-    }
-
-    /* STXP / STLXP: check excl_addr == va && excl_size == bytes */
-    put(e, LDR_X(7, 28, HV_CPU_EXCL_ADDR));
-    put(e, 0xca000000u | 6u << 16 | 7u << 5 | 7u); /* eor x7, x7, x6 */
-    uint32_t to_fail1 = e->n;
-    put(e, CBNZ_X(7));
-    put(e, 0xb9400000u | (HV_CPU_EXCL_SIZE / 4) << 10 | 28 << 5 | 7); /* ldr w7, [x28, #excl_size] */
-    put(e, 0xd1000000u | bytes << 10 | 7u << 5 | 7u);                 /* sub x7, x7, #bytes */
-    uint32_t to_fail2 = e->n;
-    put(e, CBNZ_X(7));
-    put(e, 0x92800007u); /* movn x7, #0 */
-    put(e, STR_X(7, 28, HV_CPU_EXCL_ADDR));
-
-    /* Borrow an even non-stolen pair (p0, p1) != rs for CASPAL (w6/x6, w7/x7, wp0/xp0, wp1/xp1, [x15]). */
-    int p0 = (rs == 0 || rs == 1) ? 2 : 0, p1 = p0 + 1;
-    if (rt == 31) put(e, 0xd2800006u);
-    else if (is_stolen(rt)) put(e, LDR_X(6, 28, slot_of(rt)));
-    else put(e, MOV_X(6, rt));
-    if (rt2 == 31) put(e, 0xd2800007u);
-    else if (is_stolen(rt2)) put(e, LDR_X(7, 28, slot_of(rt2)));
-    else put(e, MOV_X(7, rt2));
-    put(e, STP_X(p0, p1, 28, HV_CPU_SPILL(0)));
-    put(e, MOV_X(p0, 6));
-    put(e, MOV_X(p1, 7));
-    put(e, LDR_X(6, 28, HV_CPU_EXCL_VAL));
-    put(e, LDR_X(7, 28, HV_CPU_EXCL_VAL + 8));
-    put(e, sz << 30 | 0x0860fc00u | 6u << 16 | 15u << 5 | (uint32_t)p0); /* caspal w/x6, w/x7, w/xp0, w/xp1, [x15] */
-    put(e, LDR_X(p0, 28, HV_CPU_EXCL_VAL));
-    put(e, LDR_X(p1, 28, HV_CPU_EXCL_VAL + 8));
-    put(e, 0xca000000u | (uint32_t)p0 << 16 | 6u << 5 | 6u); /* eor x6, x6, xp0 */
-    put(e, 0xca000000u | (uint32_t)p1 << 16 | 7u << 5 | 7u); /* eor x7, x7, xp1 */
-    put(e, 0xaa0700c6u);                                      /* orr x6, x6, x7 */
-    put(e, LDP_X(p0, p1, 28, HV_CPU_SPILL(0)));
-    uint32_t to_lost = e->n;
-    put(e, CBNZ_X(6));
-    put_const_to(e, rs, 0);
-    uint32_t to_done = e->n;
-    put(e, B_OP);
-    patch_branch(&e->w[to_fail1], (int64_t)e->n - to_fail1);
-    patch_branch(&e->w[to_fail2], (int64_t)e->n - to_fail2);
-    put(e, 0x92800007u);
-    put(e, STR_X(7, 28, HV_CPU_EXCL_ADDR));
-    patch_branch(&e->w[to_lost], (int64_t)e->n - to_lost);
-    put_const_to(e, rs, 1);
-    patch_branch(&e->w[to_done], (int64_t)e->n - to_done);
-    e->ool[slow].join = e->n;
-}
-
-/* LDXR/LDAXR and STXR/STLXR (not the pairs), the way QEMU does them: LDXR is
+/* LDXR/LDAXR and STXR/STLXR (single-word), the way QEMU does them: LDXR is
    an ordinary load that records the address, size and value; STXR, if the
    address still matches, is a compare-and-swap of that value (CASAL, through
    the ordinary fast path), and succeeds if memory still held it. Another CPU's
@@ -1021,9 +924,11 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc, int from_exc
     }
     static int c_excl = -1; /* HV_C_EXCL: keep every exclusive on the C path (debugging) */
     if (c_excl < 0) c_excl = getenv("HV_C_EXCL") != NULL;
-    if (op.kind == HV_MEM_EXCL && !e->slow_mem && !c_excl) {
-        if (op.bytes == 1u << op.size) translate_excl(e, insn, pc);
-        else translate_excl_pair(e, insn, pc);
+    /* Exclusive pairs (LDXP/STXP) always go through do_exclusive() in memop.c so
+       they use the ABA-immune per-cacheline version monitor (required by Windows 11
+       ARM64 ExpInterlockedPopEntrySList, which has no sequence counter). */
+    if (op.kind == HV_MEM_EXCL && !e->slow_mem && !c_excl && op.bytes == 1u << op.size) {
+        translate_excl(e, insn, pc);
         return;
     }
     int inline_casp = op.kind == HV_MEM_CASP && !e->slow_mem && op.rs < 30 && op.rt < 30 &&

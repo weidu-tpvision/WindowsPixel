@@ -197,6 +197,16 @@ typedef struct HvPerCpu {
 #define HV_REQ_TLB_ALL 1u   /* drop the whole TLB and branch cache */
 #define HV_REQ_IJC_RESET 2u /* drop the branch cache (code changed) */
 
+/* Striped per-cacheline version + spinlock for ABA-immune LL/SC (LDXP/STXP).
+   Windows 11 ARM64 ExpInterlockedPopEntrySList stores {Depth, Head} with no
+   sequence counter and relies on hardware LL/SC failing on any intervening
+   store to the header even when {Depth, Head} returns to the same value. */
+#define HV_EXCL_STRIPES 64
+typedef struct HvExclStripe {
+    uint32_t lock;
+    uint64_t ver;
+} __attribute__((aligned(64))) HvExclStripe;
+
 typedef struct HvMachine {
     HvRam ram[HV_MAX_RAM];
     int nram;
@@ -268,6 +278,7 @@ typedef struct HvMachine {
     uint64_t *prof;
     uint32_t prof_head, prof_tail;
     int locks_inited;
+    HvExclStripe excl_stripes[HV_EXCL_STRIPES];
 } HvMachine;
 
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
