@@ -182,7 +182,22 @@ All exclusive pairs (`LDXP`/`STXP`) are routed through `do_exclusive()` in `core
 
 ---
 
-## 7. Key Takeaways for Systems Debugging
+## 7. Upstream Impact (`WindowsiOS` vs. `WindowsPixel`)
+
+This bug was **not** introduced during the Linux/Android port — it exists identically in upstream **WindowsiOS**:
+
+- Both `translate_excl_pair()` in `core/translate.c` (value-only `CASPAL` for `LDXP`/`STXP`) and `do_exclusive()` in `core/memop.c` (value-only `CAS128` without a version counter) came unmodified from the original upstream `WindowsiOS` import (`5bb57ea`).
+- The Linux/Android porting commit (`3748c83`) did not alter either function.
+
+### Why It Likely Went Unnoticed on iOS
+1. **Narrow multi-vCPU timing window:** Hitting the ABA requires one vCPU to stall between `LDXP` and `STXP` while other vCPUs perform 4–5 pop/push operations on the *same* `NPAGED_LOOKASIDE_LIST` and return `{Depth, Head}` to the exact same 128-bit value while the popped object `B` is overwritten. Even under continuous automated stress on DGX Spark, it took ~22 minutes to trigger.
+2. **Higher SMP contention on DGX Spark:** Faster host cores and sustained desktop multitasking (Edge + PowerShell + background services across 4 vCPUs) create much heavier kernel lookaside contention than typical short interactive sessions on an iPhone.
+
+Because the `HvExclStripe` fix in `cb1f4f3` relies only on standard C11 atomics, it is completely portable and applies cleanly to upstream `WindowsiOS` / Apple Silicon as well.
+
+---
+
+## 8. Key Takeaways for Systems Debugging
 
 1. **Measure before guessing:** `strace` and `/proc/<pid>/task/*/stat` ruled out I/O stalls and mutex deadlocks in minutes.
 2. **Build cheap in-engine forensics:** A 40-line `fault_loop_report()` that dumps raw guest instructions, GPRs, `[x0]`, and physical page-table descriptors turned a black-box OS freeze into a 6-instruction disassembly.
