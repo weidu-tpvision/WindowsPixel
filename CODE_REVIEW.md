@@ -30,10 +30,10 @@
 | 17 | Low | `devices/fb_android.c` | If EGL init failed the "thread started" flag stayed set (permanent black screen); every `surfaceChanged` recreated the EGL surface | Fixed |
 | 18 | Low | `MainActivity.kt` | A synthesized Shift could stick in the guest | Fixed |
 | 19 | Low | `MainActivity.kt` | The Stop button stayed active during a multi-second teardown | Fixed |
-| 20 | Low | Android manifest | The service type is `specialUse` only, so the guest mic is silent in the background; `POST_NOTIFICATIONS` is never requested | **Open** |
-| 21 | Low | Android audio | `AAudioStreamBuilder_openStream` runs on a vCPU thread inside an MMIO handler (stalls the guest) | **Open** |
-| 22 | Low | `devices/fb_display.c` | ramfb accepts `stride >= width*2` and ignores `fourcc`; consumers assume 32 bpp (garbage image, but no out-of-bounds read) | **Open** |
-| 23 | Low | `tests/test_devices.c` | Stale upstream test (`vmapple.h`, macOS path); does not build and no target runs it | **Open** |
+| 20 | Low | Android manifest | The service type is `specialUse` only, so the guest mic is silent in the background; `POST_NOTIFICATIONS` is never requested | Fixed (`5908958`) |
+| 21 | Low | Android audio | `AAudioStreamBuilder_openStream` runs on a vCPU thread inside an MMIO handler (stalls the guest) | Fixed (`5908958`) |
+| 22 | Low | `devices/fb_display.c` | ramfb accepts `stride >= width*2` and ignores `fourcc`; consumers assume 32 bpp (garbage image, but no out-of-bounds read) | Fixed (`e7c2342`) |
+| 23 | Low | `tests/test_devices.c` | Stale upstream test (`vmapple.h`, macOS path); does not build and no target runs it | Fixed (`e7c2342`) |
 
 ---
 
@@ -191,7 +191,7 @@ All 6 items from the initial "Open Items" list plus additional cross-platform bu
 
 ### Remaining Hardware Validation & Future Optimization
 - **Physical Pixel 9 run:** Verify cold `.hvsparse` unpack, UEFI $\to$ Windows 11 desktop boot, GLES 120 Hz touch/IME input, and AAudio speaker/mic on device.
-- **DGX Spark stress verification:** Re-run `./scripts/trace_freeze.sh run` under multi-tab Edge memory pressure to confirm the SMP `TLBI` fix eliminates the fault livelock in long sessions.
+- **DGX Spark stress verification:** Re-run a 30+ minute `./scripts/trace_freeze.sh run` soak test under multi-tab Edge/PowerShell load to confirm the `HvExclStripe` `LDXP`/`STXP` ABA fix (`cb1f4f3`, see [`docs/freeze_slist_aba_postmortem.md`](docs/freeze_slist_aba_postmortem.md)) eliminates the fault livelock in long sessions.
 - **Performance:** Move NVMe `pread`/`pwrite`/`fsync` off vCPU threads (`dev_mu`) and shard or reduce `tr_mu` contention.
 
 ---
@@ -199,7 +199,7 @@ All 6 items from the initial "Open Items" list plus additional cross-platform bu
 ## Verification
 
 - `make -j16`: clean, no warnings outside `third_party/`.
-- `make test-core`: all 7 suites pass (classify 43, operands 36, jit 10×2, mem 12×3+mmio, mmu 76, exc 53, jit_region).
+- `make test-core`: all 8 suites pass (`classify`, `operands`, `jit`, `mem` including `test_excl_pair_aba`, `mmu` including top-of-`TTBR1` range-wrap checks, `exc`, `jit_region`, and `devices`).
 - `make build/test_bench`: builds.
 - `make android-lib`: `libwinvm.{a,so}` and `libwinvm_jni.so` build cleanly with NDK API 34.
 - `./gradlew --offline assembleDebug -PusePrebuiltJni=true`: BUILD SUCCESSFUL, so the Kotlin changes compile.
@@ -288,6 +288,8 @@ One "freeze" during testing (a dark screen with a moving pointer) turned out **n
 - **Lesson:** "screen dark, mouse moves" is not a reliable freeze signal. Check whether the vCPU threads are spinning (the `bt` state dump) and the exception rate in the stats.
 
 ### Definitive root cause found & fixed (2026-12-07)
+
+*(For the full step-by-step forensic trace, sequence diagram, and upstream `WindowsiOS` impact analysis, see [`docs/freeze_slist_aba_postmortem.md`](docs/freeze_slist_aba_postmortem.md).)*
 
 Running a 30-minute automated stress test with the enhanced `fault_loop_report()` dump (`ccc2906`) caught the exact freeze at `t ≈ 1349s` and revealed the **true root cause**:
 
@@ -415,7 +417,7 @@ A **block** is guest code from an entry PC up to a branch, a system instruction,
 | ALU and SIMD/FP | **Copied verbatim**, with register fields remapped only when they name x18/x28/SP |
 | `ADR`/`ADRP`/`LDR literal` | Replaced by a constant load: the guest PC is known at translation time |
 | Loads/stores | Inline software-TLB check, then the host access; out-of-line slow path (§1.4) |
-| `LDXR`/`STXR` exclusives | QEMU-style: LDXR records address and value, STXR becomes a host `CASAL` against it. LDXP/STXP pairs use native `CASPAL`. |
+| `LDXR`/`STXR` exclusives | Single-word `LDXR`/`STXR` use QEMU-style value-compared `CASAL`; 128-bit `LDXP`/`STXP` pairs route through `do_exclusive()` using a 64-stripe cacheline-aligned `HvExclStripe` seqlock/spinlock + `CAS128` to prevent ABA races on Windows 11 `SLIST_HEADER`. |
 | LSE atomics (`CAS`, `LDADD`, …) | The host's own atomics on the translated address |
 | `B`/`BL`/`B.cond`/`CBZ`/`TBZ` | Chainable exits (§1.3) |
 | `BR`/`BLR`/`RET` | Inline lookup in a per-CPU **indirect-jump cache (IJC)**; on a miss, exit to the dispatcher |
@@ -575,7 +577,7 @@ Android is Linux underneath, so it reuses all of Stage A and adds:
   - a `SurfaceView` display with touch → absolute tablet;
   - hardware and IME keys → HID usages;
   - guest `open-url` requests (OAuth) opened in **Chrome Custom Tabs**;
-  - `VmForegroundService` (`specialUse`) keeps the process alive while Windows runs;
+  - `VmForegroundService` (`specialUse|microphone`) keeps the process alive while Windows runs;
   - `WinVmBridge` declares the JNI functions.
 - **Status:** the native libraries and debug APK build. Boot on a physical Pixel 9 has not been verified yet.
 

@@ -23,7 +23,7 @@
 | **Stage A: NVIDIA DGX Spark (`spark-20aa`, Linux ARM64)** | **Complete & Verified** | Standalone `./build/winvm` ([`host/main_linux.c`](host/main_linux.c)), 24.000 MHz JIT counter scaling, `memfd_create` RX/RW JIT, built-in HTML5 Canvas (`--web 8080`), RFB 3.8 VNC (`--vnc 5900` with `DesktopSize` dynamic resize), pure-C PNG export (`--screenshot`), and vendored `libslirp` v4.8.0 NAT. **Verified booting Windows 11 ARM64 across 4 vCPUs.** |
 | **Stage B: Google Pixel 9 (Tensor G4, Android 15/16) & ARM64 Android** | **APK Built · Device Test Next** | `make android-lib` builds `build/android/libwinvm.{a,so}` and `libwinvm_jni.so` (NDK API 34, `-DHAVE_SLIRP=1`, Tensor G4 `cpus 4..7` pinning, SELinux `execmem` fallback, `MAP_NORESERVE` RAM, clean `hv_winvm_destroy()` restart teardown). Includes synchronized `ANativeWindow` + GLES 3.0 120 Hz blitter ([`devices/fb_android.c`](devices/fb_android.c)), AAudio full-duplex sound ([`host/audio_android.c`](host/audio_android.c)), JNI bridge ([`winvm_jni.c`](android/app/src/main/cpp/winvm_jni.c)), and Jetpack Compose + IME soft-keyboard + Chrome Custom Tabs OAuth UI ([`android/`](android/)). |
 
-See [`docs/pixel_9_porting_plan.md`](docs/pixel_9_porting_plan.md), [`docs/android_toolchain_setup.md`](docs/android_toolchain_setup.md), and [`docs/technical_discussion_review.md`](docs/technical_discussion_review.md) for the full architecture review, Tensor G4 / Linux findings, and toolchain setup.
+See [`docs/pixel_9_porting_plan.md`](docs/pixel_9_porting_plan.md), [`docs/android_toolchain_setup.md`](docs/android_toolchain_setup.md), [`docs/technical_discussion_review.md`](docs/technical_discussion_review.md), and [`docs/freeze_slist_aba_postmortem.md`](docs/freeze_slist_aba_postmortem.md) for the full architecture review, Tensor G4 / Linux findings, toolchain setup, and the Windows 11 `SLIST` ABA freeze postmortem.
 
 ---
 
@@ -232,7 +232,7 @@ adb push work/code.fd work/vars.fd work/windows11.hvsparse /sdcard/Android/data/
 
 **Next up**
 - Validate boot, display, input, `.hvsparse` first-boot unpacking, and AAudio duplex audio on a physical Pixel 9 (16 KB ELF alignment, ART signal chain safety, async AAudio worker, and foreground microphone/notification permissions are now in place).
-- Re-run stress testing (`./scripts/trace_freeze.sh run`) on DGX Spark to confirm the SMP `hv_tlbi_drop_remote_va()` synchronization and dual-map JIT `rw` cache-clean fixes eliminate the intermittent page-fault livelock under heavy memory pressure.
+- Re-run a 30+ minute stress test (`./scripts/trace_freeze.sh run`) on DGX Spark to verify the `HvExclStripe` `LDXP`/`STXP` ABA fix (`cb1f4f3`; see [`docs/freeze_slist_aba_postmortem.md`](docs/freeze_slist_aba_postmortem.md)) eliminates the intermittent Windows 11 `ExpInterlockedPopEntrySList` livelock.
 - Move NVMe I/O off the vCPU threads, and reduce translation-lock contention for multi-process workloads.
 
 ---
@@ -246,10 +246,10 @@ WindowsPixel/
 ├── host/         # Entry assembly (enter.S), Linux/Android/macOS runners, memfd JIT, libslirp NAT, share, hvsparse, audio_android
 ├── android/      # Jetpack Compose Pixel 9 app, VmForegroundService, JNI bridge (winvm_jni.c), Gradle build
 ├── third_party/  # Self-contained vendored libslirp v4.8.0 + glib.h compatibility shim (zero external deps on Linux/Android)
-├── docs/         # Porting plan, technical review, Android NDK/APK setup, and DGX Spark runtime captures
+├── docs/         # Porting plan, technical review, Android NDK/APK setup, SLIST ABA freeze postmortem, and DGX Spark captures
 ├── scripts/      # Automated Windows 11 ARM64 ESD provisioner, Featherweight hive optimizer, and helper scripts
 ├── tools/        # hvsparse CLI, freestanding ARM64 WinPE hive surgery (opt_hive_arm64.c), and OAuth relay (winios_browser_arm64.c)
-├── tests/        # Dual Mach-O/ELF unit test suites (classify, jit_region, operands, jit, mem, mmu, exc, bench)
+├── tests/        # Dual Mach-O/ELF unit test suites (classify, jit_region, operands, jit, mem, mmu, exc, devices, bench)
 ├── CMakeLists.txt
 ├── LICENSE       # GNU General Public License v2.0 or later (GPL-2.0-or-later)
 └── THIRD_PARTY_NOTICES.md
