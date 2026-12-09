@@ -36,10 +36,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -96,7 +93,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        // HV_FLUSH=1 defers guest NVMe flushes on mobile flash; sync host cache on backgrounding.
+        // Sync host page cache on backgrounding (also useful if deferred-flush mode is enabled).
         if (WinVmBridge.nativeIsRunning()) {
             Thread { WinVmBridge.nativeFlushDisks() }.start()
         }
@@ -116,30 +113,32 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun WinPixelScreen(machineDir: File, shareDir: File, shareSock: File) {
-        val scope = rememberCoroutineScope()
-        var running by remember { mutableStateOf(WinVmBridge.nativeIsRunning()) }
-        var starting by remember { mutableStateOf(false) }
-        var unpacking by remember { mutableStateOf(false) }
-        var unpackPermille by remember { mutableIntStateOf(0) }
-        var stopping by remember { mutableStateOf(false) }
-        var errorMsg by remember { mutableStateOf<String?>(null) }
+        val vmState by VmForegroundService.state.collectAsState()
+        val running = vmState.phase == VmPhase.RUNNING
+        val starting = vmState.phase == VmPhase.STARTING
+        val unpacking = vmState.phase == VmPhase.UNPACKING
+        val stopping = vmState.phase == VmPhase.STOPPING
+        val unpackPermille = vmState.unpackPermille
+        val errorMsg = vmState.errorMsg
+
         var cpus by remember { mutableIntStateOf(4) }
         var ramMb by remember { mutableIntStateOf(4096) }
         var soundEnabled by remember { mutableStateOf(true) }
+        var deferFlush by remember { mutableStateOf(false) }
+        var deleteSparseAfterUnpack by remember { mutableStateOf(false) }
         var showToolbar by remember { mutableStateOf(true) }
-        var fsRefreshTick by remember { mutableIntStateOf(0) }
 
         val codeFile = remember(machineDir) { File(machineDir, "code.fd") }
         val varsFile = remember(machineDir) { File(machineDir, "vars.fd") }
         val rawDiskFile = remember(machineDir) { File(machineDir, "windows11.img") }
         val sparseDiskFile = remember(machineDir) { File(machineDir, "windows11.hvsparse") }
-        val hasRawDisk = remember(machineDir, fsRefreshTick) {
+        val hasRawDisk = remember(machineDir, vmState.fsVersion) {
             rawDiskFile.exists() && rawDiskFile.length() >= (64L shl 20)
         }
-        val needsUnpack = remember(machineDir, fsRefreshTick) {
+        val needsUnpack = remember(machineDir, vmState.fsVersion) {
             !hasRawDisk && sparseDiskFile.exists()
         }
-        val disk1File = remember(machineDir, fsRefreshTick) {
+        val disk1File = remember(machineDir, vmState.fsVersion) {
             listOf("virtio_net.img", "installer.img")
                 .map { File(machineDir, it) }
                 .firstOrNull { it.exists() }
@@ -147,24 +146,8 @@ class MainActivity : ComponentActivity() {
 
         val ready = codeFile.exists() && varsFile.exists() && (hasRawDisk || needsUnpack)
 
-        LaunchedEffect(unpacking) {
-            while (unpacking) {
-                val p = WinVmBridge.nativeUnpackProgress()
-                if (p >= 0) unpackPermille = p
-                delay(200)
-            }
-        }
-
         LaunchedEffect(running) {
             while (running) {
-                if (!WinVmBridge.nativeIsRunning()) {
-                    // The guest shut down by itself: release RAM, JIT, disk locks, audio and SLIRP now,
-                    // not on the next boot, since the process loses its foreground service here.
-                    withContext(Dispatchers.IO) { WinVmBridge.nativeStopVm() }
-                    running = false
-                    VmForegroundService.stop(this@MainActivity)
-                    break
-                }
                 val sz = WinVmBridge.nativeDisplaySize()
                 if (sz.size >= 2 && sz[0] > 0 && sz[1] > 0) {
                     guestWidth = sz[0]
@@ -239,15 +222,7 @@ class MainActivity : ComponentActivity() {
                             Text("Power", color = Color(0xFFFFB74D), fontSize = 12.sp)
                         }
                         TextButton(enabled = !stopping, onClick = {
-                            stopping = true
-                            scope.launch {
-                                withContext(Dispatchers.IO) {
-                                    WinVmBridge.nativeStopVm()
-                                }
-                                VmForegroundService.stop(this@MainActivity)
-                                running = false
-                                stopping = false
-                            }
+                            VmForegroundService.stopVm(this@MainActivity)
                         }) {
                             Text(if (stopping) "Stopping..." else "Stop", color = Color(0xFFEF5350), fontSize = 12.sp)
                         }
@@ -327,6 +302,19 @@ class MainActivity : ComponentActivity() {
                         Checkbox(checked = soundEnabled, onCheckedChange = { soundEnabled = it })
                         Text("Enable AAudio Duplex Sound", color = Color.White, fontSize = 13.sp)
                     }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = deferFlush, onCheckedChange = { deferFlush = it })
+                        Text("Fast disk writes (defer flushes — less safe on power loss)", color = Color(0xFFE0E0E0), fontSize = 12.sp)
+                    }
+                    if (needsUnpack) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = deleteSparseAfterUnpack,
+                                onCheckedChange = { deleteSparseAfterUnpack = it }
+                            )
+                            Text("Delete .hvsparse archive after unpack", color = Color(0xFFE0E0E0), fontSize = 12.sp)
+                        }
+                    }
                     if (unpacking) {
                         LinearProgressIndicator(
                             progress = { (unpackPermille / 1000f).coerceIn(0f, 1f) },
@@ -334,60 +322,33 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     if (errorMsg != null) {
-                        Text(errorMsg!!, color = Color(0xFFEF5350), fontSize = 13.sp)
+                        Text(errorMsg, color = Color(0xFFEF5350), fontSize = 13.sp)
                     }
                     Button(
-                        enabled = ready && !starting && !unpacking,
+                        enabled = ready && !starting && !unpacking && !stopping,
                         onClick = {
-                            errorMsg = null
-                            scope.launch {
-                                if (!hasRawDisk && sparseDiskFile.exists()) {
-                                    unpacking = true
-                                    unpackPermille = 0
-                                    val unpackErr = withContext(Dispatchers.IO) {
-                                        WinVmBridge.nativeUnpackSparse(
-                                            sparseDiskFile.absolutePath,
-                                            rawDiskFile.absolutePath
-                                        )
-                                    }
-                                    unpacking = false
-                                    fsRefreshTick++
-                                    if (unpackErr != null) {
-                                        errorMsg = unpackErr
-                                        return@launch
-                                    }
-                                }
-                                starting = true
-                                val err = withContext(Dispatchers.IO) {
-                                    WinVmBridge.nativeStartVm(
-                                        codeFile.absolutePath,
-                                        varsFile.absolutePath,
-                                        rawDiskFile.absolutePath,
-                                        disk1File?.absolutePath,
-                                        shareDir.absolutePath,
-                                        shareSock.absolutePath,
-                                        cpus,
-                                        ramMb,
-                                        soundEnabled,
-                                        false
-                                    )
-                                }
-                                starting = false
-                                if (err != null) {
-                                    errorMsg = err
-                                } else {
-                                    // Only now: stopping a service between startForegroundService() and
-                                    // its startForeground() crashes the app on API 31+.
-                                    VmForegroundService.start(this@MainActivity)
-                                    running = true
-                                }
-                            }
+                            VmForegroundService.startVm(
+                                context = this@MainActivity,
+                                codePath = codeFile.absolutePath,
+                                varsPath = varsFile.absolutePath,
+                                rawDiskPath = rawDiskFile.absolutePath,
+                                sparseDiskPath = if (needsUnpack) sparseDiskFile.absolutePath else null,
+                                deleteSparseAfterUnpack = deleteSparseAfterUnpack,
+                                disk1Path = disk1File?.absolutePath,
+                                shareDir = shareDir.absolutePath,
+                                shareSock = shareSock.absolutePath,
+                                cpus = cpus,
+                                ramMb = ramMb,
+                                soundEnabled = soundEnabled,
+                                deferFlush = deferFlush
+                            )
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         val label = when {
                             unpacking -> "Unpacking NVMe image (${unpackPermille / 10}%)..."
                             starting -> "Starting VM..."
+                            stopping -> "Stopping VM..."
                             else -> "Boot Windows 11 ARM64"
                         }
                         Text(label)

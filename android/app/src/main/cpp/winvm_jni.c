@@ -4,6 +4,8 @@
  */
 #include <android/log.h>
 #include <android/native_window_jni.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -20,15 +22,74 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "winvm-jni", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "winvm-jni", __VA_ARGS__)
 
-/* g_op_mu serializes whole start/stop operations (held for seconds: never taken on the UI thread).
-   g_life_mu is short: it guards g_surface_win and the moment the VM's display may be handed to the
-   renderer, so a surface callback can't pass a board->fb that a concurrent stop is about to free. */
+/* g_op_mu serializes whole start/stop/unpack operations (held for seconds: never taken on the UI thread).
+   g_life_mu is short: it guards g_surface_win, g_display_live, and the g_vm_live / g_active_calls
+   gate so concurrent JNI input, power-button, and background disk-flush calls drain cleanly before
+   hv_winvm_destroy() frees the board, USB mutexes, or closes disk fds. */
 static pthread_mutex_t g_op_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_life_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_drain_cv = PTHREAD_COND_INITIALIZER;
 static ANativeWindow *g_surface_win = NULL;
 static atomic_int g_vm_running = 0;
 static atomic_int g_unpack_permille = -1; /* -1 when idle, 0..1000 while unpacking .hvsparse */
 static int g_display_live = 0; /* under g_life_mu: board.fb is valid to show */
+static int g_vm_live = 0;      /* under g_life_mu: VM board & disks are valid for concurrent JNI calls */
+static int g_active_calls = 0; /* under g_life_mu: in-flight JNI calls using board/disks */
+
+static int vm_call_enter(void) {
+    pthread_mutex_lock(&g_life_mu);
+    if (!g_vm_live) {
+        pthread_mutex_unlock(&g_life_mu);
+        return 0;
+    }
+    g_active_calls++;
+    pthread_mutex_unlock(&g_life_mu);
+    return 1;
+}
+
+static void vm_call_leave(void) {
+    pthread_mutex_lock(&g_life_mu);
+    g_active_calls--;
+    if (g_active_calls == 0 && !g_vm_live) {
+        pthread_cond_broadcast(&g_drain_cv);
+    }
+    pthread_mutex_unlock(&g_life_mu);
+}
+
+static void vm_gate_and_drain(void) {
+    pthread_mutex_lock(&g_life_mu);
+    g_display_live = 0;
+    g_vm_live = 0;
+    atomic_store(&g_vm_running, 0);
+    while (g_active_calls > 0) {
+        pthread_cond_wait(&g_drain_cv, &g_life_mu);
+    }
+    pthread_mutex_unlock(&g_life_mu);
+}
+
+static void fsync_parent_dir(const char *path) {
+    const char *slash = strrchr(path, '/');
+    int dirfd = -1;
+    if (!slash) {
+        dirfd = open(".", O_RDONLY | O_DIRECTORY);
+    } else if (slash == path) {
+        dirfd = open("/", O_RDONLY | O_DIRECTORY);
+    } else {
+        size_t n = (size_t)(slash - path);
+        char *dir = malloc(n + 1);
+        if (dir) {
+            memcpy(dir, path, n);
+            dir[n] = '\0';
+            dirfd = open(dir, O_RDONLY | O_DIRECTORY);
+            free(dir);
+        }
+    }
+    if (dirfd >= 0) {
+        int sr;
+        do { sr = fsync(dirfd); } while (sr == -1 && errno == EINTR);
+        close(dirfd);
+    }
+}
 
 static const char *get_utf(JNIEnv *env, jstring s) {
     return s ? (*env)->GetStringUTFChars(env, s, NULL) : NULL; /* NULL on OOM too (exception pending) */
@@ -45,7 +106,7 @@ Java_com_winpixel_app_WinVmBridge_nativeStartVm(
     jstring j_code_fd, jstring j_vars_fd,
     jstring j_disk0, jstring j_disk1,
     jstring j_share_dir, jstring j_share_sock,
-    jint cpus, jint ram_mb, jboolean sound, jboolean no_net) {
+    jint cpus, jint ram_mb, jboolean sound, jboolean no_net, jboolean defer_flush) {
     (void)clazz;
     pthread_mutex_lock(&g_op_mu);
     if (atomic_load(&g_vm_running)) {
@@ -53,9 +114,7 @@ Java_com_winpixel_app_WinVmBridge_nativeStartVm(
         return (*env)->NewStringUTF(env, "VM is already running.");
     }
     /* Clean up any previous VM instance that exited on its own before recreating. */
-    pthread_mutex_lock(&g_life_mu);
-    g_display_live = 0;
-    pthread_mutex_unlock(&g_life_mu);
+    vm_gate_and_drain();
     hv_winvm_destroy();
 
     const char *code_fd = get_utf(env, j_code_fd);
@@ -78,6 +137,7 @@ Java_com_winpixel_app_WinVmBridge_nativeStartVm(
     cfg.jit_bytes = 256u << 20;
     cfg.no_net = no_net ? 1 : 0;
     cfg.enable_sound = sound ? 1 : 0;
+    cfg.defer_flush = defer_flush ? 1 : 0;
 
     char err[512] = {0};
     int rc = hv_winvm_create(&cfg, err, sizeof err);
@@ -98,12 +158,20 @@ Java_com_winpixel_app_WinVmBridge_nativeStartVm(
     pthread_mutex_lock(&g_life_mu);
     HvWinVirt *b = hv_winvm_board();
     g_display_live = 1;
+    g_vm_live = 1;
     if (b && b->fb && g_surface_win) hv_fb_android_set_window(b->fb, g_surface_win);
     atomic_store(&g_vm_running, 1);
     pthread_mutex_unlock(&g_life_mu);
-    hv_winvm_start(1, on_vm_exit);
+
+    if (hv_winvm_start(1, on_vm_exit) != 0) {
+        LOGE("hv_winvm_start failed: could not launch vCPU or timer threads");
+        vm_gate_and_drain();
+        hv_winvm_destroy();
+        pthread_mutex_unlock(&g_op_mu);
+        return (*env)->NewStringUTF(env, "Failed to launch VM vCPU or timer threads.");
+    }
     pthread_mutex_unlock(&g_op_mu);
-    LOGI("VM started (%d vCPUs, %llu MB RAM)", cfg.ncpus, (unsigned long long)cfg.ram_mb);
+    LOGI("VM started (%d vCPUs, %llu MB RAM, defer_flush=%d)", cfg.ncpus, (unsigned long long)cfg.ram_mb, cfg.defer_flush);
     return NULL;
 }
 
@@ -112,10 +180,7 @@ Java_com_winpixel_app_WinVmBridge_nativeStopVm(JNIEnv *env, jclass clazz) {
     (void)env;
     (void)clazz;
     pthread_mutex_lock(&g_op_mu); /* a second Stop waits, then finds nothing to destroy */
-    pthread_mutex_lock(&g_life_mu);
-    g_display_live = 0;
-    atomic_store(&g_vm_running, 0);
-    pthread_mutex_unlock(&g_life_mu);
+    vm_gate_and_drain();
     hv_winvm_destroy();
     pthread_mutex_unlock(&g_op_mu);
 }
@@ -132,7 +197,9 @@ JNIEXPORT void JNICALL
 Java_com_winpixel_app_WinVmBridge_nativeFlushDisks(JNIEnv *env, jclass clazz) {
     (void)env;
     (void)clazz;
+    if (!vm_call_enter()) return;
     hv_winvm_flush_disks();
+    vm_call_leave();
 }
 
 JNIEXPORT jint JNICALL
@@ -143,7 +210,8 @@ Java_com_winpixel_app_WinVmBridge_nativeUnpackProgress(JNIEnv *env, jclass clazz
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_winpixel_app_WinVmBridge_nativeUnpackSparse(JNIEnv *env, jclass clazz, jstring j_src, jstring j_dst) {
+Java_com_winpixel_app_WinVmBridge_nativeUnpackSparse(
+    JNIEnv *env, jclass clazz, jstring j_src, jstring j_dst, jboolean delete_src) {
     (void)clazz;
     pthread_mutex_lock(&g_op_mu);
     if (atomic_load(&g_vm_running)) {
@@ -172,9 +240,10 @@ Java_com_winpixel_app_WinVmBridge_nativeUnpackSparse(JNIEnv *env, jclass clazz, 
     LOGI("Unpacking %s -> %s", src, dst);
     int rc = hv_sparse_unpack(src, tmp, unpack_progress_cb, NULL);
     if (rc == 0) {
-        unlink(dst);
+        /* Publish atomically via rename() without unlinking any existing dst first. */
         if (rename(tmp, dst) == 0) {
-            unlink(src);
+            fsync_parent_dir(dst);
+            if (delete_src) unlink(src);
             atomic_store(&g_unpack_permille, 1000);
         } else {
             rc = -1;
@@ -197,7 +266,9 @@ JNIEXPORT void JNICALL
 Java_com_winpixel_app_WinVmBridge_nativePowerButton(JNIEnv *env, jclass clazz) {
     (void)env;
     (void)clazz;
+    if (!vm_call_enter()) return;
     hv_winvm_power_button();
+    vm_call_leave();
 }
 
 JNIEXPORT void JNICALL
@@ -221,28 +292,36 @@ Java_com_winpixel_app_WinVmBridge_nativeTabletEvent(
     JNIEnv *env, jclass clazz, jdouble x_norm, jdouble y_norm, jint buttons, jint wheel) {
     (void)env;
     (void)clazz;
+    if (!vm_call_enter()) return;
     hv_winvm_tablet(x_norm, y_norm, (uint8_t)(buttons & 0xff), (int8_t)wheel);
+    vm_call_leave();
 }
 
 JNIEXPORT void JNICALL
 Java_com_winpixel_app_WinVmBridge_nativeKeyHid(JNIEnv *env, jclass clazz, jint usage, jboolean down) {
     (void)env;
     (void)clazz;
+    if (!vm_call_enter()) return;
     hv_winvm_key_hid((uint8_t)(usage & 0xff), down ? 1 : 0);
+    vm_call_leave();
 }
 
 JNIEXPORT void JNICALL
 Java_com_winpixel_app_WinVmBridge_nativeKeyLinux(JNIEnv *env, jclass clazz, jint code, jboolean down) {
     (void)env;
     (void)clazz;
+    if (!vm_call_enter()) return;
     hv_winvm_key_linux((uint16_t)(code & 0xffff), down ? 1 : 0);
+    vm_call_leave();
 }
 
 JNIEXPORT void JNICALL
 Java_com_winpixel_app_WinVmBridge_nativeSendCtrlAltDel(JNIEnv *env, jclass clazz) {
     (void)env;
     (void)clazz;
+    if (!vm_call_enter()) return;
     hv_winvm_send_ctrl_alt_del();
+    vm_call_leave();
 }
 
 JNIEXPORT jboolean JNICALL

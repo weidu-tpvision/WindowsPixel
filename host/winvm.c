@@ -32,6 +32,7 @@
 static HvMachine m;
 static HvCpu cpus[HV_MAX_CPUS];
 static pthread_t sec_threads[HV_MAX_CPUS];
+static int sec_started[HV_MAX_CPUS];
 static int ncpus = 1;
 static HvWinVirt board;
 static HvDisk disk0 = {.fd = -1};
@@ -301,10 +302,11 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
         goto fail_out;
     }
 
-#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__ANDROID__)
-    /* Defer synchronous guest NVMe FLUSH fsyncs on mobile flash; explicit host checkpoints call hv_disk_sync(). */
-    if (!getenv("HV_FLUSH")) hv_knob[HV_K_FLUSH] = 1;
-#endif
+    /* Default to durable fsync on guest FLUSH (HV_FLUSH=0) on all platforms including mobile.
+     * Callers must explicitly opt into deferred flushes (defer_flush=1) or set HV_FLUSH. */
+    if (!getenv("HV_FLUSH")) {
+        hv_knob[HV_K_FLUSH] = c->defer_flush ? 1 : 0;
+    }
 
     m.log = c->log;
     m.stats_interval = c->stats_interval;
@@ -386,14 +388,25 @@ static void *secondary_thread(void *arg) {
     return NULL;
 }
 
-static void spawn_secondaries(void) {
+static void join_secondaries(void);
+
+static int spawn_secondaries(void) {
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
+    if (pthread_attr_init(&attr) != 0) return -1;
     pthread_attr_setstacksize(&attr, 8u << 20);
+    int rc = 0;
     for (int i = 1; i < ncpus; i++) {
-        pthread_create(&sec_threads[i], &attr, secondary_thread, &cpus[i]);
+        sec_started[i] = 0;
+        if (pthread_create(&sec_threads[i], &attr, secondary_thread, &cpus[i]) != 0) {
+            fprintf(stderr, "winvm: failed to spawn secondary vCPU %d thread\n", i);
+            rc = -1;
+            break;
+        }
+        sec_started[i] = 1;
     }
     pthread_attr_destroy(&attr);
+    if (rc != 0) join_secondaries();
+    return rc;
 }
 
 static void join_secondaries(void) {
@@ -403,9 +416,9 @@ static void join_secondaries(void) {
     }
     hv_machine_kick_all(&m);
     for (int i = 1; i < ncpus; i++) {
-        if (sec_threads[i]) {
+        if (sec_started[i]) {
             pthread_join(sec_threads[i], NULL);
-            sec_threads[i] = 0;
+            sec_started[i] = 0;
         }
     }
 }
@@ -451,7 +464,10 @@ int hv_winvm_run_cpu0(void) {
             if (board.fb) board.fb->active = 0;
             hv_winvirt_reset_cpu(&board);
             m.flush_pending = 1;
-            spawn_secondaries();
+            if (spawn_secondaries() != 0) {
+                fprintf(stderr, "winvm: failed to respawn secondary vCPUs on warm reboot\n");
+                return HV_EXIT_HALT;
+            }
             continue;
         }
         return r;
@@ -467,21 +483,39 @@ static void *cpu0_thread(void *unused) {
     return NULL;
 }
 
-void hv_winvm_start(int spawn_cpu0, void (*on_exit)(int reason)) {
+int hv_winvm_start(int spawn_cpu0, void (*on_exit)(int reason)) {
+    if (!vm_created) return -1;
+    atomic_store(&stop_requested, 0);
     exit_cb = on_exit;
-    spawn_secondaries();
-    if (pthread_create(&kicker_tid, NULL, kicker_thread, NULL) == 0) {
-        kicker_started = 1;
+    if (spawn_secondaries() != 0) goto fail_start;
+    if (pthread_create(&kicker_tid, NULL, kicker_thread, NULL) != 0) {
+        fprintf(stderr, "winvm: failed to spawn timer kicker thread\n");
+        goto fail_start;
     }
+    kicker_started = 1;
     if (spawn_cpu0) {
         pthread_attr_t attr;
-        pthread_attr_init(&attr);
+        if (pthread_attr_init(&attr) != 0) goto fail_start;
         pthread_attr_setstacksize(&attr, 8u << 20);
-        if (pthread_create(&cpu0_tid, &attr, cpu0_thread, NULL) == 0) {
-            cpu0_started = 1;
-        }
+        int rc = pthread_create(&cpu0_tid, &attr, cpu0_thread, NULL);
         pthread_attr_destroy(&attr);
+        if (rc != 0) {
+            fprintf(stderr, "winvm: failed to spawn vCPU 0 thread\n");
+            goto fail_start;
+        }
+        cpu0_started = 1;
     }
+    return 0;
+
+fail_start:
+    atomic_store(&stop_requested, 1);
+    join_secondaries();
+    if (kicker_started) {
+        pthread_join(kicker_tid, NULL);
+        kicker_started = 0;
+    }
+    exit_cb = NULL;
+    return -1;
 }
 
 void hv_winvm_stop(void) {

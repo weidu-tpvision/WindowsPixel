@@ -65,16 +65,47 @@ int hv_sparse_pack_progress(const char *src, const char *dst, void (*progress)(u
     struct stat st;
     uint8_t *buf = malloc(CHUNK);
     int rc = -1;
-    if (in < 0 || out < 0 || fstat(in, &st) != 0 || !buf) goto done;
+    if (in < 0 || out < 0 || fstat(in, &st) != 0 || st.st_size < 0 || !buf) goto done;
     uint64_t size = (uint64_t)st.st_size;
     if (write_all(out, "HVSPARSE", 8) || write_all(out, &size, 8)) goto done;
-    /* Walk the data runs (SEEK_DATA/SEEK_HOLE), and skip zero chunks inside them too. */
+    /* Walk the data runs (SEEK_DATA/SEEK_HOLE), and skip zero chunks inside them too.
+     * Only ENXIO means "no more data"; unsupported filesystems fall back to a sequential scan,
+     * and real I/O errors fail the pack rather than silently truncating to zeros. */
     off_t pos = 0;
+    int use_seek_data = 1;
     while ((uint64_t)pos < size) {
-        off_t data = lseek(in, pos, SEEK_DATA);
-        if (data < 0) break; /* no more data */
-        off_t hole = lseek(in, data, SEEK_HOLE);
-        if (hole < 0) hole = (off_t)size;
+        off_t data, hole;
+        if (use_seek_data) {
+            data = lseek(in, pos, SEEK_DATA);
+            if (data < 0) {
+                if (errno == ENXIO) break; /* no more data */
+                if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP || errno == ENOSYS) {
+                    use_seek_data = 0;
+                    data = pos;
+                    hole = (off_t)size;
+                } else {
+                    goto done; /* real I/O error */
+                }
+            } else {
+                if ((uint64_t)data >= size) break;
+                hole = lseek(in, data, SEEK_HOLE);
+                if (hole < 0) {
+                    if (errno == ENXIO) {
+                        hole = (off_t)size;
+                    } else if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP || errno == ENOSYS) {
+                        use_seek_data = 0;
+                        hole = (off_t)size;
+                    } else {
+                        goto done; /* real I/O error */
+                    }
+                }
+                if ((uint64_t)hole > size) hole = (off_t)size;
+                if (hole <= data) goto done;
+            }
+        } else {
+            data = pos;
+            hole = (off_t)size;
+        }
         for (off_t at = data; at < hole;) {
             size_t n = (size_t)(hole - at < CHUNK ? hole - at : CHUNK);
             if (pread_all(in, buf, n, at) != 0) goto done;

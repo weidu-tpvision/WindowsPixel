@@ -22,12 +22,13 @@ typedef struct HvWinVmConfig {
     void *prealloc_ram;       /* Optional pre-allocated Guest RAM (ledger-exempt on iOS) */
     int no_net;
     int enable_sound;
+    int defer_flush;          /* 0 (default): durable fsync on guest FLUSH; 1: faster, less durable deferred flush */
     int log;
     int stats_interval;
 } HvWinVmConfig;
 
 int hv_winvm_create(const HvWinVmConfig *cfg, char *err, size_t errlen);
-void hv_winvm_start(int spawn_cpu0, void (*on_exit)(int reason));
+int hv_winvm_start(int spawn_cpu0, void (*on_exit)(int reason));
 int hv_winvm_run_cpu0(void);
 void hv_winvm_stop(void);
 void hv_winvm_destroy(void);

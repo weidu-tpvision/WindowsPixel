@@ -448,7 +448,14 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     _vmStatus = [NSString stringWithFormat:@"Running Windows 11 ARM64 (%d vCPUs, %llu MB RAM)", _configuredCPUs, _configuredRamMB];
     [[UIApplication sharedApplication] setIdleTimerDisabled:YES];
 
-    hv_winvm_start(1, vm_exit_trampoline);
+    if (hv_winvm_start(1, vm_exit_trampoline) != 0) {
+        _vmRunning = NO;
+        _vmStatus = @"VM start failed: could not launch vCPU or timer threads";
+        hv_winvm_destroy();
+        dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
+        [self notifyChanged];
+        return;
+    }
 
     [self startDiagTimer];
     dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });

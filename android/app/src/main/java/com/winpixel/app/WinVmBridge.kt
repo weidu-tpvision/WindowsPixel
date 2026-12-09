@@ -17,12 +17,13 @@ object WinVmBridge {
         cpus: Int,
         ramMb: Int,
         sound: Boolean,
-        noNet: Boolean
+        noNet: Boolean,
+        deferFlush: Boolean
     ): String?
 
     external fun nativeStopVm()
     external fun nativeFlushDisks()
-    external fun nativeUnpackSparse(srcPath: String, dstPath: String): String?
+    external fun nativeUnpackSparse(srcPath: String, dstPath: String, deleteSource: Boolean): String?
     external fun nativeUnpackProgress(): Int
     external fun nativePowerButton()
     external fun nativeSetSurface(surface: Surface?)
